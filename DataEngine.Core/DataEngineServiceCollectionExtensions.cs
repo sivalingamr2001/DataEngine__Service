@@ -1,6 +1,7 @@
 ﻿using DataEngine.Core.Domain;
 using DataEngine.Core.Infrastructure;
 using DataEngine.Core.Interfaces;
+using DataEngine.Core.Repository;
 using DataEngine.Core.Security;
 using DataEngine.Core.Services;
 using Microsoft.Extensions.DependencyInjection;
@@ -25,8 +26,8 @@ public static class DataEngineServiceCollectionExtensions
         // 2. Infrastructure and data access
         services.AddScoped<IDbConnectionFactory, DbConnectionFactory>();
         services.AddScoped<IDataProvider, DapperDataProvider>();
-        //services.AddScoped<IQueryRepository, QueryRepository>();
-        //services.AddScoped<IFieldMapperRepository, FieldMapperRepository>();
+        services.AddScoped<IQueryRepository, QueryRepository>();
+        services.AddScoped<IFieldMapperRepository, FieldMapperRepository>();
         services.AddScoped<ISeedingService, SeedingService>();
 
         // 3. High-Level Processing Engines

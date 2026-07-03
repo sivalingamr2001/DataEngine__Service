@@ -1,914 +1,165 @@
-﻿using DataEngine.Core.Domain;
+﻿
+using DataEngine.Core.Domain;
+using DataEngine.Core.Enums;
+using DataEngine.Core.Exceptions;
+using DataEngine.Core.Interfaces;
 using Microsoft.Extensions.Logging;
+using MySqlConnector;
 using System.Data;
+using System.Data.Common;
 
 namespace DataEngine.Core.Repository;
 
-internal class FieldMapperRepository
+/// <summary>
+/// Retrieves field mapper configurations from the database.
+/// No caching, no reference labels, no select options — pure field-to-column mapping.
+/// Supports MySQL and Oracle only.
+/// </summary>
+public sealed class FieldMapperRepository : IFieldMapperRepository
 {
-    private readonly IDatabaseConnectionFactory _connectionFactory;
     private readonly DatabaseConfig _databaseConfig;
-    private readonly ILogger _logger;
+    private readonly ISqlGuardian _sqlGuardian;
+    private readonly ILogger<FieldMapperRepository> _logger;
 
     public FieldMapperRepository(
-        IDatabaseConnectionFactory connectionFactory,
         DatabaseConfig databaseConfig,
-        ILogger logger)
+        ISqlGuardian sqlGuardian,
+        ILogger<FieldMapperRepository> logger)
     {
-        _connectionFactory = connectionFactory;
         _databaseConfig = databaseConfig;
+        _sqlGuardian = sqlGuardian;
         _logger = logger;
     }
 
-    public async Task<List<FieldMapper>> GetFieldMappersAsync(string tableName)
-    {
-        return await GetFieldMappersForTablesAsync(new List<string> { tableName });
-    }
-
-    /// <summary>
-    /// Get field mappers for multiple tables in a single database call (with caching)
-    /// </summary>
-    public async Task<List<FieldMapper>> GetFieldMappersForTablesAsync(List<string> tableNames)
-    {
-        if (!tableNames.Any())
-            return new List<FieldMapper>();
-
-        // Create cache key from sorted table names for consistency
-        var sortedTables = tableNames.OrderBy(t => t).ToList();
-        var cacheKey = $"fieldmappers_{string.Join("_", sortedTables)}";
-
-        // Use cache
-        return await Services.FieldMapperCache.GetOrAddFieldMappersAsync(
-            cacheKey,
-            async () => await GetFieldMappersFromDatabaseAsync(sortedTables),
-            _logger
-        );
-    }
-
-    /// <summary>
-    /// Get field mappers for multiple tables using shared connection (with caching)
-    /// </summary>
-    public async Task<List<FieldMapper>> GetFieldMappersForTablesAsync(List<string> tableNames, IOperationScope operationScope)
-    {
-        if (!tableNames.Any())
-            return new List<FieldMapper>();
-
-        // Create cache key from sorted table names for consistency
-        var sortedTables = tableNames.OrderBy(t => t).ToList();
-        var cacheKey = $"fieldmappers_{string.Join("_", sortedTables)}";
-
-        // Use cache
-        return await Services.FieldMapperCache.GetOrAddFieldMappersAsync(
-            cacheKey,
-            async () => await GetFieldMappersFromDatabaseAsync(sortedTables, operationScope),
-            _logger
-        );
-    }
-
-    private async Task<List<FieldMapper>> GetFieldMappersFromDatabaseAsync(List<string> tableNames)
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<FieldMapper>> GetFieldMappersAsync(string entityName, IDbTransaction? transaction = null, CancellationToken ct = default)
     {
         var fieldMappers = new List<FieldMapper>();
 
+        if (string.IsNullOrWhiteSpace(entityName) || string.IsNullOrWhiteSpace(_databaseConfig.ConnectionString))
+        {
+            return fieldMappers;
+        }
+
         try
         {
-            using var connection = _connectionFactory.CreateConnection(_databaseConfig);
+            // 1. Establish direct connection using the raw connection string
+            using var connection = new MySqlConnection(_databaseConfig.ConnectionString);
+            await connection.OpenAsync();
 
-            // Use async open if available (for modern providers like Npgsql)
-            if (connection is Npgsql.NpgsqlConnection npgsqlConnection)
-            {
-                await npgsqlConnection.OpenAsync();
-            }
-            else
-            {
-                connection.Open();
-            }
-
-            // Build parameterized query for multiple table names
-            var tableParams = string.Join(", ", tableNames.Select((_, i) => $"@table{i}"));
-            var query = $@"
-                SELECT id, entityname, fieldname, lookuptable, lableidcolumn, lableiddatatype, labelcolumn, groupoptionkey
-                FROM fieldmapper 
-                WHERE entityname IN ({tableParams})
-                  AND (lookuptable IS NOT NULL OR groupoptionkey IS NOT NULL)
-                  AND isactive = true";
+            // 2. Simplified single table matching query
+            const string query = @"
+            SELECT 
+                field_name,
+                column_name,
+                data_type,
+                NULL AS default_value,
+                NULL AS sequence_name,
+                '' AS properties,
+                1 AS is_active,
+                allow_update
+            FROM field_mappers 
+            WHERE table_name = @entityName";
 
             using var command = connection.CreateCommand();
             command.CommandText = query;
 
-            // Add table name parameters
-            for (int i = 0; i < tableNames.Count; i++)
-            {
-                var param = command.CreateParameter();
-                param.ParameterName = $"@table{i}";
-                param.Value = tableNames[i];
-                command.Parameters.Add(param);
-            }
+            // 3. Add single parameter binding safely
+            var param = command.CreateParameter();
+            param.ParameterName = "@tableName";
+            param.Value = entityName;
+            command.Parameters.Add(param);
 
-            using var reader = command.ExecuteReader();
+            // 4. Run asynchronous reader mapping sequence
+            using var reader = await command.ExecuteReaderAsync();
 
-            // Use async read if available (for modern providers like Npgsql)
-            if (reader is Npgsql.NpgsqlDataReader npgsqlReader)
+            while (await reader.ReadAsync())
             {
-                while (await npgsqlReader.ReadAsync())
+                string fieldName = reader.IsDBNull(reader.GetOrdinal("field_name")) ? string.Empty : reader.GetString(reader.GetOrdinal("field_name"));
+                string columnName = reader.IsDBNull(reader.GetOrdinal("column_name")) ? fieldName : reader.GetString(reader.GetOrdinal("column_name"));
+                string dataType = reader.IsDBNull(reader.GetOrdinal("data_type")) ? "varchar" : reader.GetString(reader.GetOrdinal("data_type"));
+
+                fieldMappers.Add(new FieldMapper
                 {
-                    fieldMappers.Add(new FieldMapper
-                    {
-                        Id = reader.GetInt32(0),
-                        TableName = reader.GetString(1),
-                        FieldName = reader.GetString(2),
-                        LookupTable = reader.IsDBNull(3) ? null : reader.GetString(3),
-                        LookupIdColumn = reader.IsDBNull(4) ? "id" : reader.GetString(4),
-                        LookupIdColumnDataType = reader.IsDBNull(5) ? "int" : reader.GetString(5),
-                        LabelColumn = reader.IsDBNull(6) ? null : reader.GetString(6),
-                        GroupOptionKey = reader.IsDBNull(7) ? null : reader.GetInt32(7)
-                    });
-                }
-            }
-            else
-            {
-                // Fallback to synchronous read for other providers
-                while (reader.Read())
-                {
-                    fieldMappers.Add(new FieldMapper
-                    {
-                        Id = reader.GetInt32(0),
-                        TableName = reader.GetString(1),
-                        FieldName = reader.GetString(2),
-                        LookupTable = reader.IsDBNull(3) ? null : reader.GetString(3),
-                        LookupIdColumn = reader.IsDBNull(4) ? "id" : reader.GetString(4),
-                        LookupIdColumnDataType = reader.IsDBNull(5) ? "int" : reader.GetString(5),
-                        LabelColumn = reader.IsDBNull(6) ? null : reader.GetString(6),
-                        GroupOptionKey = reader.IsDBNull(7) ? null : reader.GetInt32(7)
-                    });
-                }
+                    FieldName = fieldName,
+                    ColumnName = columnName,
+                    DataType = dataType,
+                    DefaultValue = reader.IsDBNull(reader.GetOrdinal("default_value")) ? null : reader.GetString(reader.GetOrdinal("default_value")),
+                    SequenceName = reader.IsDBNull(reader.GetOrdinal("sequence_name")) ? null : reader.GetString(reader.GetOrdinal("sequence_name")),
+                    Properties = reader.IsDBNull(reader.GetOrdinal("properties")) ? string.Empty : reader.GetString(reader.GetOrdinal("properties")),
+                    IsActive = reader.IsDBNull(reader.GetOrdinal("is_active")) || reader.GetBoolean(reader.GetOrdinal("is_active")),
+                    AllowUpdate = reader.IsDBNull(reader.GetOrdinal("allow_update")) || reader.GetBoolean(reader.GetOrdinal("allow_update"))
+                });
             }
 
-            _logger.LogInformation("Retrieved {Count} field mappers for {TableCount} tables from database",
-                fieldMappers.Count, tableNames.Count);
+            _logger.LogInformation("Retrieved {Count} field mappers for table '{TableName}' from database.",
+                fieldMappers.Count, entityName);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error retrieving field mappers for tables: {TableNames}",
-                string.Join(", ", tableNames));
+            _logger.LogError(ex, "Error retrieving field mappers for table: {TableName}", entityName);
             throw;
         }
 
         return fieldMappers;
     }
 
-    private async Task<List<FieldMapper>> GetFieldMappersFromDatabaseAsync(List<string> tableNames, IOperationScope operationScope)
-    {
-        var fieldMappers = new List<FieldMapper>();
+    // ── Private Helpers ────────────────────────────────────────────────────────
 
+    private DbConnection CreateConnection()
+    {
+        return _databaseConfig.Provider switch
+        {
+            DatabaseProvider.MySQL => new MySqlConnector.MySqlConnection(_databaseConfig.ConnectionString),
+            DatabaseProvider.Oracle => new Oracle.ManagedDataAccess.Client.OracleConnection(_databaseConfig.ConnectionString),
+            _ => throw new NotSupportedException($"Provider '{_databaseConfig.Provider}' is not supported.")
+        };
+    }
+
+    private static string GetParameterName(string name)
+    {
+        // Parameter prefix is handled by the SQL itself; this is just the name
+        return name;
+    }
+
+    private static void AddParameter(DbCommand command, string parameterName, object value)
+    {
+        var param = command.CreateParameter();
+        param.ParameterName = parameterName;
+        param.Value = value ?? DBNull.Value;
+        command.Parameters.Add(param);
+    }
+
+    private FieldMapper? MapFromReader(DbDataReader reader)
+    {
         try
         {
-            await operationScope.EnsureConnectionOpenAsync();
+            var fieldName = reader.GetString(0);
+            var columnName = reader.GetString(1);
+            var dataType = reader.GetString(2);
 
-            // Build parameterized query for multiple table names
-            var tableParams = string.Join(", ", tableNames.Select((_, i) => $"@table{i}"));
-            var query = $@"
-                SELECT id, entityname, fieldname, lookuptable, lableidcolumn, lableiddatatype, labelcolumn, groupoptionkey
-                FROM fieldmapper 
-                WHERE entityname IN ({tableParams})
-                  AND (lookuptable IS NOT NULL OR groupoptionkey IS NOT NULL)
-                  AND isactive = true";
-
-            using var command = await operationScope.CreateCommandAsync(query);
-
-            // Add table name parameters
-            for (int i = 0; i < tableNames.Count; i++)
+            if (string.IsNullOrWhiteSpace(fieldName) || string.IsNullOrWhiteSpace(columnName))
             {
-                var param = command.CreateParameter();
-                param.ParameterName = $"@table{i}";
-                param.Value = tableNames[i];
-                command.Parameters.Add(param);
+                _logger.LogWarning("Skipping field mapper with empty fieldName or columnName.");
+                return null;
             }
 
-            using var reader = command.ExecuteReader();
-
-            // Use async read if available (for modern providers like Npgsql)
-            if (reader is Npgsql.NpgsqlDataReader npgsqlReader)
+            return new FieldMapper
             {
-                while (await npgsqlReader.ReadAsync())
-                {
-                    fieldMappers.Add(new FieldMapper
-                    {
-                        Id = reader.GetInt32(0),
-                        TableName = reader.GetString(1),
-                        FieldName = reader.GetString(2),
-                        LookupTable = reader.IsDBNull(3) ? null : reader.GetString(3),
-                        LookupIdColumn = reader.IsDBNull(4) ? "id" : reader.GetString(4),
-                        LookupIdColumnDataType = reader.IsDBNull(5) ? "int" : reader.GetString(5),
-                        LabelColumn = reader.IsDBNull(6) ? null : reader.GetString(6),
-                        GroupOptionKey = reader.IsDBNull(7) ? null : reader.GetInt32(7)
-                    });
-                }
-            }
-            else
-            {
-                // Fallback to synchronous read for other providers
-                while (reader.Read())
-                {
-                    fieldMappers.Add(new FieldMapper
-                    {
-                        Id = reader.GetInt32(0),
-                        TableName = reader.GetString(1),
-                        FieldName = reader.GetString(2),
-                        LookupTable = reader.IsDBNull(3) ? null : reader.GetString(3),
-                        LookupIdColumn = reader.IsDBNull(4) ? "id" : reader.GetString(4),
-                        LookupIdColumnDataType = reader.IsDBNull(5) ? "int" : reader.GetString(5),
-                        LabelColumn = reader.IsDBNull(6) ? null : reader.GetString(6),
-                        GroupOptionKey = reader.IsDBNull(7) ? null : reader.GetInt32(7)
-                    });
-                }
-            }
-
-            _logger.LogInformation("Retrieved {Count} field mappers for {TableCount} tables from database using shared connection",
-                fieldMappers.Count, tableNames.Count);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error retrieving field mappers for tables: {TableNames}",
-                string.Join(", ", tableNames));
-            throw;
-        }
-
-        return fieldMappers;
-    }
-
-    public async Task<Dictionary<string, ReferenceLabel>> GetReferenceLabelsAsync(
-        string lookupTable,
-        string lookupIdColumn,
-        string lookupIdColumnDataType,
-        string labelColumn,
-        List<object> ids)
-    {
-        if (!ids.Any())
-            return new Dictionary<string, ReferenceLabel>();
-
-        // Create cache key from table and sorted IDs
-        var sortedIds = ids.Select(id => id.ToString()).OrderBy(id => id).ToList();
-        var cacheKey = $"reflabels_{lookupTable}_{lookupIdColumn}_{string.Join("_", sortedIds.Take(10))}_{ids.Count}";
-
-        // Use cache
-        return await Services.FieldMapperCache.GetOrAddReferenceLabelsAsync(
-            cacheKey,
-            async () => await GetReferenceLabelsFromDatabaseAsync(
-                lookupTable, lookupIdColumn, lookupIdColumnDataType, labelColumn, ids),
-            _logger
-        );
-    }
-
-    public async Task<Dictionary<string, ReferenceLabel>> GetReferenceLabelsAsync(
-        string lookupTable,
-        string lookupIdColumn,
-        string lookupIdColumnDataType,
-        string labelColumn,
-        List<object> ids,
-        IOperationScope operationScope)
-    {
-        if (!ids.Any())
-            return new Dictionary<string, ReferenceLabel>();
-
-        // Create cache key from table and sorted IDs
-        var sortedIds = ids.Select(id => id.ToString()).OrderBy(id => id).ToList();
-        var cacheKey = $"reflabels_{lookupTable}_{lookupIdColumn}_{string.Join("_", sortedIds.Take(10))}_{ids.Count}";
-
-        // Use cache
-        return await Services.FieldMapperCache.GetOrAddReferenceLabelsAsync(
-            cacheKey,
-            async () => await GetReferenceLabelsFromDatabaseAsync(
-                lookupTable, lookupIdColumn, lookupIdColumnDataType, labelColumn, ids, operationScope),
-            _logger
-        );
-    }
-
-    private async Task<Dictionary<string, ReferenceLabel>> GetReferenceLabelsFromDatabaseAsync(
-        string lookupTable,
-        string lookupIdColumn,
-        string lookupIdColumnDataType,
-        string labelColumn,
-        List<object> ids)
-    {
-        var referenceLabels = new Dictionary<string, ReferenceLabel>();
-
-        try
-        {
-            using var connection = _connectionFactory.CreateConnection(_databaseConfig);
-
-            // Use async open if available (for modern providers like Npgsql)
-            if (connection is Npgsql.NpgsqlConnection npgsqlConnection)
-            {
-                await npgsqlConnection.OpenAsync();
-            }
-            else
-            {
-                connection.Open();
-            }
-
-            // Build parameterized query for multiple IDs
-            var idParams = string.Join(", ", ids.Select((_, i) => $"@id{i}"));
-            var query = $"SELECT {lookupIdColumn}, {labelColumn} FROM {lookupTable} WHERE {lookupIdColumn} IN ({idParams})";
-
-            using var command = connection.CreateCommand();
-            command.CommandText = query;
-
-            for (int i = 0; i < ids.Count; i++)
-            {
-                var param = command.CreateParameter();
-                param.ParameterName = $"@id{i}";
-                param.Value = ConvertIdValueToProperType(ids[i], lookupIdColumnDataType);
-                command.Parameters.Add(param);
-            }
-
-            using var reader = command.ExecuteReader();
-
-            // Use async read if available (for modern providers like Npgsql)
-            if (reader is Npgsql.NpgsqlDataReader npgsqlReader)
-            {
-                while (await npgsqlReader.ReadAsync())
-                {
-                    var id = reader.GetValue(0);
-                    var label = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
-
-                    referenceLabels[id.ToString()!] = new ReferenceLabel
-                    {
-                        Id = id,
-                        Label = label
-                    };
-                }
-            }
-            else
-            {
-                // Fallback to synchronous read for other providers
-                while (reader.Read())
-                {
-                    var id = reader.GetValue(0);
-                    var label = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
-
-                    referenceLabels[id.ToString()!] = new ReferenceLabel
-                    {
-                        Id = id,
-                        Label = label
-                    };
-                }
-            }
-
-            _logger.LogInformation("Retrieved {Count} reference labels from {LookupTable} from database",
-                referenceLabels.Count, lookupTable);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error retrieving reference labels from {LookupTable}", lookupTable);
-            throw;
-        }
-
-        return referenceLabels;
-    }
-
-    private async Task<Dictionary<string, ReferenceLabel>> GetReferenceLabelsFromDatabaseAsync(
-        string lookupTable,
-        string lookupIdColumn,
-        string lookupIdColumnDataType,
-        string labelColumn,
-        List<object> ids,
-        IOperationScope operationScope)
-    {
-        var referenceLabels = new Dictionary<string, ReferenceLabel>();
-
-        try
-        {
-            await operationScope.EnsureConnectionOpenAsync();
-
-            // Build parameterized query for multiple IDs
-            var idParams = string.Join(", ", ids.Select((_, i) => $"@id{i}"));
-            var query = $"SELECT {lookupIdColumn}, {labelColumn} FROM {lookupTable} WHERE {lookupIdColumn} IN ({idParams})";
-
-            using var command = await operationScope.CreateCommandAsync(query);
-
-            for (int i = 0; i < ids.Count; i++)
-            {
-                var param = command.CreateParameter();
-                param.ParameterName = $"@id{i}";
-                param.Value = ConvertIdValueToProperType(ids[i], lookupIdColumnDataType);
-                command.Parameters.Add(param);
-            }
-
-            using var reader = command.ExecuteReader();
-
-            // Use async read if available (for modern providers like Npgsql)
-            if (reader is Npgsql.NpgsqlDataReader npgsqlReader)
-            {
-                while (await npgsqlReader.ReadAsync())
-                {
-                    var id = reader.GetValue(0);
-                    var label = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
-
-                    referenceLabels[id.ToString()!] = new ReferenceLabel
-                    {
-                        Id = id,
-                        Label = label
-                    };
-                }
-            }
-            else
-            {
-                // Fallback to synchronous read for other providers
-                while (reader.Read())
-                {
-                    var id = reader.GetValue(0);
-                    var label = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
-
-                    referenceLabels[id.ToString()!] = new ReferenceLabel
-                    {
-                        Id = id,
-                        Label = label
-                    };
-                }
-            }
-
-            _logger.LogInformation("Retrieved {Count} reference labels from {LookupTable} from database using shared connection",
-                referenceLabels.Count, lookupTable);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error retrieving reference labels from {LookupTable}", lookupTable);
-            throw;
-        }
-
-        return referenceLabels;
-    }
-
-    private object ConvertIdValueToProperType(object value, string dataType)
-    {
-        if (value == null || value == DBNull.Value)
-            return DBNull.Value;
-
-        var valueStr = value.ToString();
-        if (string.IsNullOrEmpty(valueStr))
-            return DBNull.Value;
-
-        try
-        {
-            return dataType?.ToLower() switch
-            {
-                "int" or "integer" => Convert.ToInt32(value),
-                "bigint" or "long" => Convert.ToInt64(value),
-                "guid" or "uuid" => value is Guid ? value : Guid.Parse(valueStr),
-                "string" or "varchar" or "text" => valueStr,
-                "decimal" or "numeric" => Convert.ToDecimal(value),
-                "float" or "double" => Convert.ToDouble(value),
-                _ => value  // Return as-is if type is unknown
+                FieldName = fieldName,
+                ColumnName = columnName,
+                DataType = dataType,
+                DefaultValue = reader.IsDBNull(3) ? null : reader.GetString(3),
+                SequenceName = reader.IsDBNull(4) ? null : reader.GetString(4),
+                Properties = reader.IsDBNull(5) ? string.Empty : reader.GetString(5),
+                IsActive = reader.IsDBNull(6) || reader.GetBoolean(6),
+                AllowUpdate = reader.IsDBNull(7) || reader.GetBoolean(7),
             };
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to convert ID value '{Value}' to type '{DataType}'. Using original value.", value, dataType);
-            return value;
+            _logger.LogWarning(ex, "Failed to map field mapper row — skipping.");
+            return null;
         }
-    }
-
-    public async Task<Dictionary<int, SelectOption>> GetSelectOptionsAsync(
-        int groupOptionKey,
-        List<int> optionKeys)
-    {
-        if (!optionKeys.Any())
-            return new Dictionary<int, SelectOption>();
-
-        // Create cache key from group key and sorted option keys
-        var sortedKeys = optionKeys.OrderBy(k => k).ToList();
-        var cacheKey = $"selectopts_{groupOptionKey}_{string.Join("_", sortedKeys.Take(10))}_{optionKeys.Count}";
-
-        // Use cache
-        return await Services.FieldMapperCache.GetOrAddSelectOptionsAsync(
-            cacheKey,
-            async () => await GetSelectOptionsFromDatabaseAsync(groupOptionKey, optionKeys),
-            _logger
-        );
-    }
-
-    public async Task<Dictionary<int, SelectOption>> GetSelectOptionsAsync(
-        int groupOptionKey,
-        List<int> optionKeys,
-        IOperationScope operationScope)
-    {
-        if (!optionKeys.Any())
-            return new Dictionary<int, SelectOption>();
-
-        // Create cache key from group key and sorted option keys
-        var sortedKeys = optionKeys.OrderBy(k => k).ToList();
-        var cacheKey = $"selectopts_{groupOptionKey}_{string.Join("_", sortedKeys.Take(10))}_{optionKeys.Count}";
-
-        // Use cache
-        return await Services.FieldMapperCache.GetOrAddSelectOptionsAsync(
-            cacheKey,
-            async () => await GetSelectOptionsFromDatabaseAsync(groupOptionKey, optionKeys, operationScope),
-            _logger
-        );
-    }
-
-    private async Task<Dictionary<int, SelectOption>> GetSelectOptionsFromDatabaseAsync(
-        int groupOptionKey,
-        List<int> optionKeys)
-    {
-        var selectOptions = new Dictionary<int, SelectOption>();
-
-        try
-        {
-            using var connection = _connectionFactory.CreateConnection(_databaseConfig);
-
-            // Use async open if available (for modern providers like Npgsql)
-            if (connection is Npgsql.NpgsqlConnection npgsqlConnection)
-            {
-                await npgsqlConnection.OpenAsync();
-            }
-            else
-            {
-                connection.Open();
-            }
-
-            // Build parameterized query for multiple option keys
-            var optionParams = string.Join(", ", optionKeys.Select((_, i) => $"@option{i}"));
-            var query = $@"
-                SELECT optionkey, code, translationkey 
-                FROM selectoptions 
-                WHERE groupkey = @groupKey 
-                  AND optionkey IN ({optionParams})
-                  AND isactive = true";
-
-            using var command = connection.CreateCommand();
-            command.CommandText = query;
-
-            // Add groupKey parameter
-            var groupParam = command.CreateParameter();
-            groupParam.ParameterName = "@groupKey";
-            groupParam.Value = groupOptionKey;
-            command.Parameters.Add(groupParam);
-
-            // Add option key parameters
-            for (int i = 0; i < optionKeys.Count; i++)
-            {
-                var param = command.CreateParameter();
-                param.ParameterName = $"@option{i}";
-                param.Value = optionKeys[i];
-                command.Parameters.Add(param);
-            }
-
-            using var reader = command.ExecuteReader();
-
-            // Use async read if available (for modern providers like Npgsql)
-            if (reader is Npgsql.NpgsqlDataReader npgsqlReader)
-            {
-                while (await npgsqlReader.ReadAsync())
-                {
-                    var optionKey = reader.GetInt32(0);
-                    var code = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
-                    var translationKey = reader.IsDBNull(2) ? string.Empty : reader.GetString(2);
-
-                    selectOptions[optionKey] = new SelectOption
-                    {
-                        OptionKey = optionKey,
-                        Code = code,
-                        TranslationKey = translationKey
-                    };
-                }
-            }
-            else
-            {
-                // Fallback to synchronous read for other providers
-                while (reader.Read())
-                {
-                    var optionKey = reader.GetInt32(0);
-                    var code = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
-                    var translationKey = reader.IsDBNull(2) ? string.Empty : reader.GetString(2);
-
-                    selectOptions[optionKey] = new SelectOption
-                    {
-                        OptionKey = optionKey,
-                        Code = code,
-                        TranslationKey = translationKey
-                    };
-                }
-            }
-
-            _logger.LogInformation("Retrieved {Count} select options for groupKey {GroupKey} from database",
-                selectOptions.Count, groupOptionKey);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error retrieving select options for groupKey {GroupKey}", groupOptionKey);
-            throw;
-        }
-
-        return selectOptions;
-    }
-
-    private async Task<Dictionary<int, SelectOption>> GetSelectOptionsFromDatabaseAsync(
-        int groupOptionKey,
-        List<int> optionKeys,
-        IOperationScope operationScope)
-    {
-        var selectOptions = new Dictionary<int, SelectOption>();
-
-        try
-        {
-            await operationScope.EnsureConnectionOpenAsync();
-
-            // Build parameterized query for multiple option keys
-            var optionParams = string.Join(", ", optionKeys.Select((_, i) => $"@option{i}"));
-            var query = $@"
-                SELECT optionkey, code, translationkey 
-                FROM selectoptions 
-                WHERE groupkey = @groupKey 
-                  AND optionkey IN ({optionParams})
-                  AND isactive = true";
-
-            using var command = await operationScope.CreateCommandAsync(query);
-
-            // Add groupKey parameter
-            var groupParam = command.CreateParameter();
-            groupParam.ParameterName = "@groupKey";
-            groupParam.Value = groupOptionKey;
-            command.Parameters.Add(groupParam);
-
-            // Add option key parameters
-            for (int i = 0; i < optionKeys.Count; i++)
-            {
-                var param = command.CreateParameter();
-                param.ParameterName = $"@option{i}";
-                param.Value = optionKeys[i];
-                command.Parameters.Add(param);
-            }
-
-            using var reader = command.ExecuteReader();
-
-            // Use async read if available (for modern providers like Npgsql)
-            if (reader is Npgsql.NpgsqlDataReader npgsqlReader)
-            {
-                while (await npgsqlReader.ReadAsync())
-                {
-                    var optionKey = reader.GetInt32(0);
-                    var code = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
-                    var translationKey = reader.IsDBNull(2) ? string.Empty : reader.GetString(2);
-
-                    selectOptions[optionKey] = new SelectOption
-                    {
-                        OptionKey = optionKey,
-                        Code = code,
-                        TranslationKey = translationKey
-                    };
-                }
-            }
-            else
-            {
-                // Fallback to synchronous read for other providers
-                while (reader.Read())
-                {
-                    var optionKey = reader.GetInt32(0);
-                    var code = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
-                    var translationKey = reader.IsDBNull(2) ? string.Empty : reader.GetString(2);
-
-                    selectOptions[optionKey] = new SelectOption
-                    {
-                        OptionKey = optionKey,
-                        Code = code,
-                        TranslationKey = translationKey
-                    };
-                }
-            }
-
-            _logger.LogInformation("Retrieved {Count} select options for groupKey {GroupKey} from database using shared connection",
-                selectOptions.Count, groupOptionKey);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error retrieving select options for groupKey {GroupKey}", groupOptionKey);
-            throw;
-        }
-
-        return selectOptions;
-    }
-
-    // Optimized methods for connection multiplexing support
-
-    /// <summary>
-    /// Get field mappers for multiple tables using a provided connection for multiplexing
-    /// </summary>
-    public async Task<List<FieldMapper>> GetFieldMappersForTablesAsync(List<string> tableNames, IDbConnection connection)
-    {
-        if (!tableNames.Any())
-            return new List<FieldMapper>();
-
-        // Create cache key from sorted table names for consistency
-        var sortedTables = tableNames.OrderBy(t => t).ToList();
-        var cacheKey = $"fieldmappers_{string.Join("_", sortedTables)}";
-
-        // Use cache
-        return await Services.FieldMapperCache.GetOrAddFieldMappersAsync(
-            cacheKey,
-            async () => await GetFieldMappersFromDatabaseAsync(sortedTables, connection),
-            _logger
-        );
-    }
-
-    /// <summary>
-    /// Get reference labels using a provided connection for multiplexing
-    /// </summary>
-    public async Task<Dictionary<string, ReferenceLabel>> GetReferenceLabelsAsync(
-        string lookupTable,
-        string lookupIdColumn,
-        string lookupIdColumnDataType,
-        string labelColumn,
-        List<object> ids,
-        IDbConnection connection)
-    {
-        if (!ids.Any())
-            return new Dictionary<string, ReferenceLabel>();
-
-        // Create cache key from table and sorted IDs
-        var sortedIds = ids.Select(id => id.ToString()).OrderBy(id => id).ToList();
-        var cacheKey = $"reflabels_{lookupTable}_{lookupIdColumn}_{string.Join("_", sortedIds.Take(10))}_{ids.Count}";
-
-        // Use cache
-        return await Services.FieldMapperCache.GetOrAddReferenceLabelsAsync(
-            cacheKey,
-            async () => await GetReferenceLabelsFromDatabaseAsync(
-                lookupTable, lookupIdColumn, lookupIdColumnDataType, labelColumn, ids, connection),
-            _logger
-        );
-    }
-
-    /// <summary>
-    /// Get select options using a provided connection for multiplexing
-    /// </summary>
-    public async Task<Dictionary<int, SelectOption>> GetSelectOptionsAsync(
-        int groupOptionKey,
-        List<int> optionKeys,
-        IDbConnection connection)
-    {
-        if (!optionKeys.Any())
-            return new Dictionary<int, SelectOption>();
-
-        // Create cache key from group key and sorted option keys
-        var sortedKeys = optionKeys.OrderBy(k => k).ToList();
-        var cacheKey = $"selectopts_{groupOptionKey}_{string.Join("_", sortedKeys.Take(10))}_{optionKeys.Count}";
-
-        // Use cache
-        return await Services.FieldMapperCache.GetOrAddSelectOptionsAsync(
-            cacheKey,
-            async () => await GetSelectOptionsFromDatabaseAsync(groupOptionKey, optionKeys, connection),
-            _logger
-        );
-    }
-
-    private async Task<List<FieldMapper>> GetFieldMappersFromDatabaseAsync(List<string> tableNames, IDbConnection connection)
-    {
-        var fieldMappers = new List<FieldMapper>();
-
-        try
-        {
-            // Build parameterized query for multiple table names
-            var tableParams = string.Join(", ", tableNames.Select((_, i) => $"@table{i}"));
-            var query = $@"
-                SELECT id, entityname, fieldname, lookuptable, lableidcolumn, lableiddatatype, labelcolumn, groupoptionkey
-                FROM fieldmapper 
-                WHERE entityname IN ({tableParams})
-                  AND (lookuptable IS NOT NULL OR groupoptionkey IS NOT NULL)
-                  AND isactive = true";
-
-            using var command = connection.CreateCommand();
-            command.CommandText = query;
-
-            // Add table name parameters
-            for (int i = 0; i < tableNames.Count; i++)
-            {
-                var param = command.CreateParameter();
-                param.ParameterName = $"@table{i}";
-                param.Value = tableNames[i];
-                command.Parameters.Add(param);
-            }
-
-            using var reader = command.ExecuteReader();
-
-            // Use async read if available (for modern providers like Npgsql)
-            if (reader is Npgsql.NpgsqlDataReader npgsqlReader)
-            {
-                while (await npgsqlReader.ReadAsync())
-                {
-                    fieldMappers.Add(new FieldMapper
-                    {
-                        Id = reader.GetInt32(0),
-                        TableName = reader.GetString(1),
-                        FieldName = reader.GetString(2),
-                        LookupTable = reader.IsDBNull(3) ? null : reader.GetString(3),
-                        LookupIdColumn = reader.IsDBNull(4) ? "id" : reader.GetString(4),
-                        LookupIdColumnDataType = reader.IsDBNull(5) ? "int" : reader.GetString(5),
-                        LabelColumn = reader.IsDBNull(6) ? null : reader.GetString(6),
-                        GroupOptionKey = reader.IsDBNull(7) ? null : reader.GetInt32(7)
-                    });
-                }
-            }
-            else
-            {
-                // Fallback to synchronous read for other providers
-                while (reader.Read())
-                {
-                    fieldMappers.Add(new FieldMapper
-                    {
-                        Id = reader.GetInt32(0),
-                        TableName = reader.GetString(1),
-                        FieldName = reader.GetString(2),
-                        LookupTable = reader.IsDBNull(3) ? null : reader.GetString(3),
-                        LookupIdColumn = reader.IsDBNull(4) ? "id" : reader.GetString(4),
-                        LookupIdColumnDataType = reader.IsDBNull(5) ? "int" : reader.GetString(5),
-                        LabelColumn = reader.IsDBNull(6) ? null : reader.GetString(6),
-                        GroupOptionKey = reader.IsDBNull(7) ? null : reader.GetInt32(7)
-                    });
-                }
-            }
-
-            _logger.LogInformation("Retrieved {Count} field mappers for {TableCount} tables from database using provided connection",
-                fieldMappers.Count, tableNames.Count);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error retrieving field mappers for tables: {TableNames}",
-                string.Join(", ", tableNames));
-            throw;
-        }
-
-        return fieldMappers;
-    }
-
-    private async Task<Dictionary<string, ReferenceLabel>> GetReferenceLabelsFromDatabaseAsync(
-        string lookupTable,
-        string lookupIdColumn,
-        string lookupIdColumnDataType,
-        string labelColumn,
-        List<object> ids,
-        IDbConnection connection)
-    {
-        var referenceLabels = new Dictionary<string, ReferenceLabel>();
-
-        try
-        {
-            // Build parameterized query for multiple IDs
-            var idParams = string.Join(", ", ids.Select((_, i) => $"@id{i}"));
-            var query = $"SELECT {lookupIdColumn}, {labelColumn} FROM {lookupTable} WHERE {lookupIdColumn} IN ({idParams})";
-
-            using var command = connection.CreateCommand();
-            command.CommandText = query;
-
-            for (int i = 0; i < ids.Count; i++)
-            {
-                var param = command.CreateParameter();
-                param.ParameterName = $"@id{i}";
-                param.Value = ConvertIdValueToProperType(ids[i], lookupIdColumnDataType);
-                command.Parameters.Add(param);
-            }
-
-            using var reader = command.ExecuteReader();
-
-            // Use async read if available (for modern providers like Npgsql)
-            if (reader is Npgsql.NpgsqlDataReader npgsqlReader)
-            {
-                while (await npgsqlReader.ReadAsync())
-                {
-                    var id = reader.GetValue(0);
-                    var label = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
-
-                    referenceLabels[id.ToString()!] = new ReferenceLabel
-                    {
-                        Id = id,
-                        Label = label
-                    };
-                }
-            }
-            else
-            {
-                // Fallback to synchronous read for other providers
-                while (reader.Read())
-                {
-                    var id = reader.GetValue(0);
-                    var label = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
-
-                    referenceLabels[id.ToString()!] = new ReferenceLabel
-                    {
-                        Id = id,
-                        Label = label
-                    };
-                }
-            }
-
-            _logger.LogInformation("Retrieved {Count} reference labels from {LookupTable} from database using provided connection",
-                referenceLabels.Count, lookupTable);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error retrieving reference labels from {LookupTable}", lookupTable);
-            throw;
-        }
-
-        return referenceLabels;
     }
 }

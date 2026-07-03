@@ -9,9 +9,7 @@ namespace DataEngine.API.Interfaces;
 /// </summary>
 public interface IDynProcessRepository : IFetchQueryEngine, ITransactionEngine
 {
-    // Inherited from IFetchQueryEngine:
-     Task<FetchResult<Dictionary<string, object?>>> ExecuteQueryAsync(FetchConfig config, CancellationToken ct = default);
-
-    // Inherited from ITransactionEngine:
-    Task<TransactionResult> ProcessTransactionAsync(TransactionRequest request, CancellationToken ct = default);
+    // This interface inherits all members from IFetchQueryEngine and ITransactionEngine
+    // - ExecuteQueryAsync(FetchConfig config, CancellationToken ct)
+    // - ProcessTransactionAsync(TransactionRequest request, CancellationToken ct)
 }

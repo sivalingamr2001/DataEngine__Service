@@ -1,7 +1,9 @@
+using DataEngine.API.Interfaces;
 using DataEngine.Core;
 using DataEngine.Core.Domain;
 using DataEngine.Core.Enums;
 using DataEngine.Core.Interfaces;
+using Scalar.AspNetCore;
 
 namespace DataEngine.Api;
 
@@ -11,11 +13,13 @@ public class Program
     {
         var builder = WebApplication.CreateBuilder(args);
 
-        // Add services to the container.
+        // Core App Setup
         builder.Services.AddControllers();
-        builder.Services.AddEndpointsApiExplorer();
 
-        // 3. Register your Data Engine with the unified configuration object
+        // 1. Native OpenAPI Document Generation Setup (.NET Core standard)
+        builder.Services.AddOpenApi();
+
+        // Database Configuration Extraction
         var connectionString = builder.Configuration.GetConnectionString("DefaultConnection") ?? string.Empty;
         var provider = Enum.TryParse<DatabaseProvider>(builder.Configuration["ConnectionStrings:Provider"], true, out var parsedProvider)
             ? parsedProvider
@@ -27,20 +31,31 @@ public class Program
             Provider = provider
         });
 
+        // Register IDynProcessRepository implementation
+        builder.Services.AddScoped<IDynProcessRepository, DynProcessRepository>();
+
         var app = builder.Build();
 
-        // Run initial data seeding before the app starts serving requests.
+        // Database Seeding Engine
         using (var scope = app.Services.CreateScope())
         {
             var seedingService = scope.ServiceProvider.GetRequiredService<ISeedingService>();
             await seedingService.SeedAsync();
         }
 
-        // Configure the HTTP request pipeline.
+        // Middleware Mapping Pipeline
         if (app.Environment.IsDevelopment())
         {
-            app.UseSwagger();
-            app.UseSwaggerUI();
+            // Maps the metadata endpoint out to /openapi/v1.json
+            app.MapOpenApi();
+
+            // Mounts the interactive REST endpoint dashboard cleanly at /scalar/v1
+            app.MapScalarApiReference(options =>
+            {
+                options.WithTitle("DataEngine Management API")
+                       .WithTheme(ScalarTheme.Purple)
+                       .WithDefaultHttpClient(ScalarTarget.CSharp, ScalarClient.HttpClient);
+            });
         }
 
         app.UseHttpsRedirection();

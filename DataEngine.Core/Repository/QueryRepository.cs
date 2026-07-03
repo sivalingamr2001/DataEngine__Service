@@ -1,176 +1,191 @@
-﻿using DataEngine.Core.Domain;
+﻿
+using DataEngine.Core.Domain;
+using DataEngine.Core.Enums;
+using DataEngine.Core.Exceptions;
+using DataEngine.Core.Infrastructure;
 using DataEngine.Core.Interfaces;
+using DataEngine.Core.Security;
+using DataEngine.Core.Services;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using System.Data;
 using System.Data.Common;
 
 namespace DataEngine.Core.Repository;
 
-public class QueryRepository : IQueryRepository
+/// <summary>
+/// Retrieves stored query definitions from the database.
+/// Supports MySQL and Oracle only. No caching.
+/// </summary>
+public sealed class QueryRepository : IQueryRepository
 {
-    private readonly IDatabaseConnectionFactory _connectionFactory;
     private readonly DatabaseConfig _databaseConfig;
-    private readonly ISqlValidator _sqlValidator;
+    private readonly ISqlGuardian _sqlGuardian;
     private readonly ILogger<QueryRepository> _logger;
 
     public QueryRepository(
-        IDatabaseConnectionFactory connectionFactory,
         DatabaseConfig databaseConfig,
-        ISqlValidator sqlValidator,
+        ISqlGuardian sqlGuardian,
         ILogger<QueryRepository> logger)
     {
-        _connectionFactory = connectionFactory;
         _databaseConfig = databaseConfig;
-        _sqlValidator = sqlValidator;
+        _sqlGuardian = sqlGuardian;
         _logger = logger;
     }
 
-    // Replace the problematic lines in the GetQueryDefinitionAsync and GetAllQueryDefinitionsAsync methods
-
-    public async Task<QueryDefinition?> GetQueryDefinitionAsync(int queryNumber)
+    /// <inheritdoc />
+    public async Task<QueryDefinition?> GetQueryDefinitionAsync(int queryNumber, CancellationToken ct = default)
     {
-        try
+        if (queryNumber <= 0)
         {
-            using var connection = _connectionFactory.CreateConnection(_databaseConfig);
-
-            // Use consistent async connection opening
-            await ((DbConnection)connection).OpenAsync();
-
-            using var command = connection.CreateCommand();
-            command.CommandText = "SELECT query_number, query_text, description FROM query_definitions WHERE query_number = @queryNumber";
-
-            var parameter = command.CreateParameter();
-            parameter.ParameterName = "@queryNumber";
-            parameter.Value = queryNumber;
-            command.Parameters.Add(parameter);
-
-            // Cast command to DbCommand to use ExecuteReaderAsync
-            using var reader = await ((DbCommand)command).ExecuteReaderAsync();
-
-            if (await reader.ReadAsync())
-            {
-                return new QueryDefinition
-                {
-                    QueryNumber = reader.GetInt32("query_number"),
-                    QueryText = reader.IsDBNull("query_text") ? string.Empty : reader.GetString("query_text"),
-                    Description = reader.GetString("description")
-                };
-            }
-
+            _logger.LogWarning("GetQueryDefinitionAsync called with invalid queryNumber: {QueryNumber}", queryNumber);
             return null;
         }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error retrieving query definition for query number {QueryNumber}", queryNumber);
-            throw;
-        }
-    }
 
-    public async Task<List<QueryDefinition>> GetAllQueryDefinitionsAsync()
-    {
-        var queries = new List<QueryDefinition>();
+        // Fixed: Selected ONLY existing columns from your schema definition.
+        // Maps your 'id' column to bind with the input parameter.
+        var sql = _databaseConfig.Provider switch
+        {
+            DatabaseProvider.MySQL => """
+            SELECT id, definition_key, table_name, description, query_text, is_active
+            FROM de_query_definitions
+            WHERE id = @queryNumber
+            """,
+
+            DatabaseProvider.Oracle => """
+            SELECT id, definition_key, table_name, description, query_text, is_active
+            FROM de_query_definitions
+            WHERE id = :queryNumber
+            """,
+
+            _ => throw new NotSupportedException(
+                $"Database provider '{_databaseConfig.Provider}' is not supported. Use MySQL or Oracle.")
+        };
 
         try
         {
-            using var connection = _connectionFactory.CreateConnection(_databaseConfig);
+            await using var connection = CreateConnection();
+            await connection.OpenAsync(ct);
 
-            // Use consistent async connection opening
-            await ((DbConnection)connection).OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = sql;
+            AddParameter(command, GetParameterName("queryNumber"), queryNumber);
 
-            using var command = connection.CreateCommand();
-            command.CommandText = "SELECT query_number, query_text, fetch_json, is_fetch_json, description FROM query_definitions ORDER BY query_number";
+            await using var reader = await command.ExecuteReaderAsync(ct);
 
-            // Cast command to DbCommand to use ExecuteReaderAsync
-            using var reader = await ((DbCommand)command).ExecuteReaderAsync();
-
-            while (await reader.ReadAsync())
+            // 1. Advance the cursor to the first record safely
+            if (await reader.ReadAsync(ct))
             {
-                queries.Add(new QueryDefinition
+                // 2. Extract values cleanly while the reader cursor is open and active
+                var queryDef = new QueryDefinition
                 {
-                    QueryNumber = reader.GetInt32("query_number"),
-                    QueryText = reader.IsDBNull("query_text") ? string.Empty : reader.GetString("query_text"),
-                    Description = reader.GetString("description")
-                });
+                    QueryNumber = reader.GetInt32(reader.GetOrdinal("id")),
+                    DefinitionKey = reader.GetString(reader.GetOrdinal("definition_key")),
+                    TableName = reader.GetString(reader.GetOrdinal("table_name")),
+                    Description = reader.IsDBNull(reader.GetOrdinal("description")) ? null : reader.GetString(reader.GetOrdinal("description")),
+                    QueryText = reader.GetString(reader.GetOrdinal("query_text")),
+                    IsActive = reader.GetBoolean(reader.GetOrdinal("is_active"))
+                };
+
+                _logger.LogDebug("Retrieved query definition {QueryNumber}: {Description}",
+                    queryDef.QueryNumber, queryDef.Description);
+
+                return queryDef;
             }
 
-            return queries;
+            _logger.LogWarning("Query definition not found for queryNumber: {QueryNumber}", queryNumber);
+            return null;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not DataEngineException)
         {
-            _logger.LogError(ex, "Error retrieving all query definitions");
+            _logger.LogError(ex, "Failed to retrieve query definition for queryNumber: {QueryNumber}", queryNumber);
             throw;
         }
     }
 
     /// <summary>
-    /// Optimized method to get query definition using a provided connection
-    /// for connection multiplexing and read replica support
+    /// Get all query definitions. Optional — for admin/management use.
     /// </summary>
-    public async Task<QueryDefinition?> GetQueryDefinitionAsync(int queryNumber, IDbConnection connection)
+    public async Task<IReadOnlyList<QueryDefinition>> GetAllQueryDefinitionsAsync(CancellationToken ct = default)
     {
+        var sql = _databaseConfig.Provider switch
+        {
+            DatabaseProvider.MySQL => """
+                SELECT query_number, query_text, description, is_fetch_json, fetch_json
+                FROM de_query_definitions
+                ORDER BY query_number
+                """,
+
+            DatabaseProvider.Oracle => """
+                SELECT query_number, query_text, description, is_fetch_json, fetch_json
+                FROM de_query_definitions
+                ORDER BY query_number
+                """,
+
+            _ => throw new NotSupportedException(
+                $"Database provider '{_databaseConfig.Provider}' is not supported. Use MySQL or Oracle.")
+        };
+
         try
         {
-            using var command = connection.CreateCommand();
-            command.CommandText = "SELECT query_number, query_text, description FROM query_definitions WHERE query_number = @queryNumber";
+            await using var connection = CreateConnection();
+            await connection.OpenAsync(ct);
 
-            var parameter = command.CreateParameter();
-            parameter.ParameterName = "@queryNumber";
-            parameter.Value = queryNumber;
-            command.Parameters.Add(parameter);
+            await using var command = connection.CreateCommand();
+            command.CommandText = sql;
 
-            // Cast command to DbCommand to use ExecuteReaderAsync
-            using var reader = await ((DbCommand)command).ExecuteReaderAsync();
+            var queries = new List<QueryDefinition>();
+            await using var reader = await command.ExecuteReaderAsync(ct);
 
-            if (await reader.ReadAsync())
+            while (await reader.ReadAsync(ct))
             {
-                return new QueryDefinition
-                {
-                    QueryNumber = reader.GetInt32("query_number"),
-                    QueryText = reader.IsDBNull("query_text") ? string.Empty : reader.GetString("query_text"),
-                    Description = reader.GetString("description")
-                };
+                var queryDef = MapFromReader(reader);
+                queries.Add(queryDef);
             }
 
-            return null;
+            _logger.LogInformation("Retrieved {Count} query definitions from {Provider}.",
+                queries.Count, _databaseConfig.Provider);
+
+            return queries;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not DataEngineException)
         {
-            _logger.LogError(ex, "Error retrieving query definition for query number {QueryNumber} using provided connection", queryNumber);
+            _logger.LogError(ex, "Failed to retrieve all query definitions from {Provider}.", _databaseConfig.Provider);
             throw;
         }
     }
 
-    /// <summary>
-    /// Optimized method to get all query definitions using a provided connection
-    /// </summary>
-    public async Task<List<QueryDefinition>> GetAllQueryDefinitionsAsync(IDbConnection connection)
+    // ── Private Helpers ──────────────────────────────────────────────────────
+
+    private DbConnection CreateConnection()
     {
-        var queries = new List<QueryDefinition>();
-
-        try
+        return _databaseConfig.Provider switch
         {
-            using var command = connection.CreateCommand();
-            command.CommandText = "SELECT query_number, query_text, fetch_json, is_fetch_json, description FROM query_definitions ORDER BY query_number";
+            DatabaseProvider.MySQL => new MySqlConnector.MySqlConnection(_databaseConfig.ConnectionString),
+            DatabaseProvider.Oracle => new Oracle.ManagedDataAccess.Client.OracleConnection(_databaseConfig.ConnectionString),
+            _ => throw new NotSupportedException($"Provider '{_databaseConfig.Provider}' is not supported.")
+        };
+    }
 
-            // Cast command to DbCommand to use ExecuteReaderAsync
-            using var reader = await ((DbCommand)command).ExecuteReaderAsync();
+    private static string GetParameterName(string name)
+    {
+        return name;
+    }
 
-            while (await reader.ReadAsync())
-            {
-                queries.Add(new QueryDefinition
-                {
-                    QueryNumber = reader.GetInt32("query_number"),
-                    QueryText = reader.IsDBNull("query_text") ? string.Empty : reader.GetString("query_text"),
-                    Description = reader.GetString("description")
-                });
-            }
+    private static void AddParameter(DbCommand command, string parameterName, object value)
+    {
+        var param = command.CreateParameter();
+        param.ParameterName = parameterName;
+        param.Value = value ?? DBNull.Value;
+        command.Parameters.Add(param);
+    }
 
-            return queries;
-        }
-        catch (Exception ex)
+    private QueryDefinition MapFromReader(DbDataReader reader)
+    {
+        return new QueryDefinition
         {
-            _logger.LogError(ex, "Error retrieving all query definitions using provided connection");
-            throw;
-        }
+            QueryNumber = reader.GetInt32(0),
+            QueryText = reader.IsDBNull(1) ? string.Empty : reader.GetString(1),
+            Description = reader.IsDBNull(2) ? null : reader.GetString(2)
+        };
     }
 }
