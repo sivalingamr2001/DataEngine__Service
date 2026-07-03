@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="DataEngine.API/DataEngine.API.csproj" Id="d5f91006-5d3c-4760-8c62-90773a9925c0" />
+  <Project Path="DataEngine.Core/DataEngine.Core.csproj" Id="aecba516-7579-4f4d-a0ee-422bcb97140d" />
+</Solution>

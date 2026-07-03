@@ -1,0 +1,36 @@
+﻿<Project Sdk="Microsoft.NET.Sdk.Web">
+
+	<PropertyGroup>
+		<TargetFramework>net10.0</TargetFramework>
+		<Nullable>enable</Nullable>
+		<ImplicitUsings>enable</ImplicitUsings>
+	</PropertyGroup>
+
+	<ItemGroup>
+	  <Compile Remove="ExternalSources\**" />
+	  <Content Remove="ExternalSources\**" />
+	  <EmbeddedResource Remove="ExternalSources\**" />
+	  <None Remove="ExternalSources\**" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.9" />
+		<PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
+
+		<PackageReference Include="Dapper" Version="2.1.79" />
+		<PackageReference Include="Oracle.ManagedDataAccess.Core" Version="23.26.200" />
+		<PackageReference Include="MySqlConnector" Version="2.6.1" />
+		<PackageReference Include="Swashbuckle.AspNetCore" Version="7.0.0" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\DataEngine.Core\DataEngine.Core.csproj" />
+	</ItemGroup>
+
+	<ItemGroup>
+	  <Reference Include="ConnectionDll">
+	    <HintPath>ExternalSource\ConnectionDll.dll</HintPath>
+	  </Reference>
+	</ItemGroup>
+
+</Project>
